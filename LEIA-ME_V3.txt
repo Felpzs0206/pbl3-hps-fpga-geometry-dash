@@ -1,0 +1,180 @@
+================================================================================
+ PBL_FINAL  V3  -  SEM PISCAR, SEM DESSINCRONIA, TELA SO DEPOIS DO C
+================================================================================
+
+POR QUE PISCAVA / DESSINCRONIZAVA (causas encontradas)
+-----------------------------------------------------
+1. O framebuffer de poligonos era UNICO: o C apagava a posicao antiga e
+   redesenhava enquanto o monitor lia a mesma memoria -> o monitor via o
+   "buraco" entre apagar e desenhar (pisca-pisca).
+2. usleep(8) depois de CADA comando: no Linux isso dorme ~80-100 us, nao 8.
+   Um quadro levava dezenas de ms -> jogo atrasado/aos saltos.
+3. Retangulos/triangulos com x negativo ou alem de 319 "davam a volta" na
+   memoria e apareciam do outro lado da tela (lixo = imagem "fora de sync").
+4. A flag de tela ligava com QUALQUER escrita do HPS e nunca desligava:
+   ao rodar o C de novo, a imagem velha aparecia antes do jogo.
+5. O "framebuffer duplo" antigo ficava DEPOIS do compositor e trocava em todo
+   VSYNC: so atrasava a imagem 1 quadro e gastava ~160 blocos M10K.
+6. Terminal: "implicit declaration of function 'usleep'" (sw/run_program.c),
+   erro do system("echo 1 > ...") e stdin deixado em O_NONBLOCK ao sair.
+7. Rasterizador nunca escrevia o ultimo pixel (canto inferior direito).
+
+O QUE MUDOU
+-----------
+HARDWARE (precisa recompilar no Quartus):
+  rtl/frame_control_unit.v  agora e o DUPLO BUFFER DE POLIGONOS.
+                            O rasterizador escreve no buffer de tras; o
+                            monitor le o da frente.
+  rtl/test_top.v            - troca de buffer SO no VSYNC (handshake 50<->25 MHz)
+                            - FLAG display_on: tela PRETA ate o C mandar
+                              DISPLAY 1; volta a preto com DISPLAY 0
+                            - reset = KEY[0] OU reset do HPS (sincronizado)
+  rtl/control_unit_32.v     novos estados S_SWAP/S_SWAP2; HALT nao trava mais
+  rtl/instruction_decoder.v novas instrucoes (prefixo EXT, opcode 0):
+                              0x04000000  FRAME_SWAP  (espera VSYNC e troca)
+                              0x05000000  DISPLAY 0   (tela preta)
+                              0x05000001  DISPLAY 1   (liga a imagem)
+  rtl/rasterizer.v          recorte na borda da tela + ultimo pixel corrigido
+  rtl/gpu_cmd_fifo.v        32 posicoes + "quase cheia" (folga p/ o HPS)
+  ghrd_top.v                STATUS bit4 = HW_V3 (bitstream novo),
+                            bit5 = flag DISPLAY ligada
+
+SOFTWARE:
+  2_geometry_dash/gpu_driver.c  sem usleep, sem system(), recorte de
+                                coordenadas, gpu_swap(), gpu_display()
+  2_geometry_dash/geometry_dash.c
+     - cada quadro e desenhado INTEIRO no buffer de tras + FRAME_SWAP
+     - loop preso ao VSYNC: 1 passo de fisica por quadro (~59,5 Hz)
+     - tela so liga depois que o titulo esta pronto nos 2 buffers
+     - X / ESC / Ctrl+C / kill: desliga a tela e restaura o terminal
+     - fisica revisada: TODOS os niveis testados como venciveis
+       (bot de teste venceu 120/120 partidas)
+  sw/run_program.c              sem aviso de usleep; usa SWAP + DISPLAY
+
+PASSO A PASSO
+-------------
+ 1. Quartus: abrir soc_system.qpf
+ 2. (So se o Platform Designer reclamar) Tools > Options > IP Search Path
+    -> pasta "ip" do projeto; abrir soc_system.qsys > Generate HDL
+ 3. Processing > Start Compilation (Full Compilation)
+ 4. Programar o output_files/soc_system.sof NOVO na DE1-SoC
+    -> o monitor deve ficar PRETO (correto: o C ainda nao rodou)
+ 5. No HPS:
+      cd 2_geometry_dash
+      sh compilar.sh
+      sudo ./geometry_dash
+
+ Se aparecer "AVISO: a FPGA esta com o bitstream ANTIGO", o .sof gravado
+ nao e o novo: refaca os passos 3 e 4.
+
+O JOGO (V3.1 - mais parecido com o Geometry Dash)
+------------------------------------------------
+  MODOS      CUBO: pula e gira 180 graus no ar; sobe em blocos.
+             NAVE: cada toque impulsiona para cima (a nave inclina).
+  PORTAIS    rosa = vira NAVE         verde = volta a CUBO
+             amarelo = gravidade invertida (anda no teto)
+             azul    = gravidade normal
+             setas   = velocidade (1 seta lenta, 2 normal, 3 rapida)
+  ITENS      orb amarelo : toque enquanto passa por ele = pulo no ar
+             orb azul    : toque = inverte a gravidade
+             pad amarelo : super pulo automatico
+             moedas      : 3 por fase, algumas fora do caminho obvio
+  TELA       porcentagem e barra de progresso, moedas da tentativa,
+             numero da tentativa no comeco da fase, particulas,
+             rastro da nave, explosao ao morrer, fogos ao vencer
+  FASES      1 NEON (cubo + nave), 2 PULSE (gravidade, orb azul,
+             nave com gravidade invertida), 3 INFERNO (rapida, nave
+             apertada). As fases sao FIXAS: iguais em toda tentativa.
+  RECORDE    melhor % e moedas de cada fase ficam em geometry_dash.sav
+             (na pasta onde o jogo rodou) e aparecem no menu de fases.
+
+  Todas as fases foram testadas por um bot de busca: as 3 sao venciveis
+  e as 9 moedas sao alcancaveis. Pior quadro ~3 ms (o limite e 16,8 ms).
+
+DRIVER EM ASSEMBLY (V3.3)
+-------------------------
+  ANTES: o jogo NAO usava assembly. O unico .S do projeto
+  (sw/driver_arm_busca_ativa.S) e so um modelo com TODO, feito para o modo
+  "busca ativa", que esta DESLIGADO no hardware (active_mode = 1'b0).
+  O jogo falava com a FPGA 100% em C.
+
+  AGORA: 2_geometry_dash/gpu_asm.S (ARMv7) faz todo o acesso ao hardware:
+    gpu_asm_open          svc open("/dev/mem", O_RDWR|O_SYNC)
+    gpu_asm_map           svc mmap2 da ponte 0xFF200000 (4 KB)
+    gpu_asm_unmap/close   svc munmap / close
+    gpu_asm_write         str no CMD (0x00) + dmb
+    gpu_asm_status        ldr do STATUS (0x10)
+    gpu_asm_wait_not_full espera o bit FULL apagar (com limite)
+    gpu_asm_send          NOP entre palavras iguais + controle de fluxo
+                          + escrita + atualiza a ultima palavra
+    gpu_asm_wait_idle     espera FIFO vazia e GPU parada (2 leituras
+                          seguidas); depois de FRAME_SWAP espera o VSYNC
+  O gpu_driver.c so monta as instrucoes da ISA e chama essas funcoes.
+
+  Testado no emulador ARM (qemu-arm): todas as syscalls, leitura/escrita
+  nos offsets certos, tempos-limite, e um watchpoint do depurador gravou
+  CADA escrita no CMD: 399 instrucoes chegaram na ordem, com NOP entre
+  as repetidas, igual ao que a FPGA espera.
+
+  Compilar (o compilar.sh ja faz isso):
+    gcc -std=c99 -O2 -Wall -Wextra -o geometry_dash geometry_dash.c gpu_driver.c gpu_asm.S -lm
+
+FASE 4: INFINITA (V3.2)
+-----------------------
+  - Gerada enquanto voce joga, diferente a cada tentativa.
+  - Fica mais dificil com a distancia: mais rapida, naves mais apertadas,
+    gravidade invertida, orbs azuis, nave com gravidade invertida.
+  - As cores mudam a cada trecho.
+  - PONTOS = distancia (1 ponto a cada 24 px) + 10 por moeda.
+  - No topo: moedas | trofeu com o recorde | pontos (amarelo quando passa
+    do recorde). Ao morrer: pontos, estrela piscando se for recorde.
+  - Recorde salvo em geometry_dash.sav (aparece no card do menu).
+  - Testada por bot: 25 partidas diferentes chegaram a ~1666 pontos
+    (40000 px) sem nenhum trecho impossivel, tocando ou segurando.
+
+TECLADO E MOUSE USB LIGADOS NA PLACA (V3.2)
+------------------------------------------
+  Antes NAO funcionava: o jogo so lia o terminal (SSH/serial), e um teclado
+  ligado na USB da DE1-SoC manda as teclas para /dev/input, nao para o
+  terminal. Agora o jogo le /dev/input/eventX direto:
+  - Plug-and-play: pode ligar ou desligar com o jogo aberto.
+  - Teclado: mesmas teclas do terminal; Ctrl+C tambem sai.
+  - Mouse: clique esquerdo = pular / confirmar / tentar de novo,
+           clique direito = pausa, rodinha ou arrastar = escolher fase.
+  - SEGURAR funciona como no GD de verdade: o cubo pula sem parar e a
+    nave sobe enquanto o botao estiver apertado.
+  - O jogo "pega" o teclado so para ele (as teclas nao vao para o login
+    da placa) e devolve ao sair.
+  - Precisa rodar com sudo (ja e o caso). Se ligar e nada acontecer,
+    confira com:  ls /dev/input   (deve aparecer event0, event1...)
+
+CONTROLES
+---------
+  ESPACO / W / seta cima / ENTER : pular / impulsionar a nave / confirmar
+  A / D, setas ou rodinha        : escolher fase (4 = INFINITA)
+  clique esquerdo do mouse       : pular / confirmar
+  clique direito do mouse        : pausa
+  P                              : pausa
+  R                              : reiniciar a fase
+  M                              : voltar ao menu de fases
+  X / ESC / Ctrl+C               : sair (tela volta a ficar preta)
+
+  Dica: segurar ESPACO funciona (o terminal repete a tecla), mas na NAVE
+  o melhor e dar toques ritmados.
+
+AJUSTES (geometry_dash.c)
+-------------------------
+  SPEED_SLOW/NORMAL/FAST     velocidades (px por quadro)
+  CUBE_G / CUBE_JUMP         gravidade e pulo do cubo
+  SHIP_G / SHIP_FLAP         gravidade e impulso da nave
+  build_level_1/2/3()        montagem das fases (spikes, block, pad,
+                             orb, portal, ship_column, coin)
+
+VALIDADO AQUI
+-------------
+  - RTL simulado no Icarus Verilog: tela preta antes do C, troca de buffer
+    so no VSYNC (~16,8 ms), DISPLAY 0/1, recorte nas bordas.
+  - C compilado sem avisos (gcc -Wall -Wextra) para x86 e ARM (HPS).
+  - Loop do jogo testado com GPU simulada.
+  - NAO testado: compilacao no Quartus e execucao na placa real.
+    Os arquivos .txt antigos de correcoes foram movidos para docs_antigos/.
