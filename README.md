@@ -26,9 +26,9 @@ Projeto completo de integração **hardware/software** na plataforma **Terasic D
 
 Nas etapas anteriores do projeto, foi desenvolvido o coprocessador gráfico em FPGA com ISA própria de 32 bits e unidades de *background*, *sprites* e polígonos, além do acesso MMIO pelo HPS. No Problema 3, o objetivo é fechar o produto final do console dedicado:
 
-- **Aplicação do jogo em C (`2_geometry_dash/geometry_dash.c`):** implementa a lógica completa, máquina de estados, pontuação/progresso, persistência de recordes e leitura de periféricos de entrada, sem desenhar pixels diretamente pela CPU e sem bibliotecas gráficas de terceiros.
-- **Driver de sistema (`2_geometry_dash/gpu_asm.S` + `2_geometry_dash/gpu_driver.c/.h`):** expõe uma API estável em C apoiada integralmente por rotinas em **Assembly ARMv7** para mapeamento MMIO (`/dev/mem`), escrita de instruções, leitura de status e sincronização de quadro.
-- **Coprocessador gráfico em FPGA (`ghrd_top.v` + `rtl/`):** recebe instruções de 32 bits pela ponte *Lightweight HPS-to-FPGA*, enfileira na FIFO de comandos, rasteriza em duplo buffer sincronizado com o VSYNC e gera o sinal VGA contínuo.
+- **Aplicação do jogo (C):** implementa a lógica completa, máquina de estados, pontuação/progresso, persistência de recordes e leitura de periféricos de entrada, sem desenhar pixels diretamente pela CPU e sem bibliotecas gráficas de terceiros.
+- **Driver de sistema (C + Assembly ARMv7):** expõe uma API estável em C apoiada integralmente por rotinas em Assembly ARMv7 para mapeamento MMIO, escrita de instruções, leitura de status e sincronização de quadro.
+- **Coprocessador gráfico (FPGA):** recebe instruções de 32 bits pela ponte *Lightweight HPS-to-FPGA*, enfileira na FIFO de comandos, rasteriza em duplo buffer sincronizado com o VSYNC e gera o sinal VGA contínuo.
 
 ---
 
@@ -64,35 +64,33 @@ Nas etapas anteriores do projeto, foi desenvolvido o coprocessador gráfico em F
 
 ## 3. Arquitetura do Sistema e Decisões de Projeto
 
-### 3.1 Visão em Três Camadas
+### 3.1 Visão Geral da Arquitetura e Fluxo de Ponta a Ponta
 
-```mermaid
-flowchart TD
-    IN_TTY["Terminal SSH / Serial (termios raw + O_NONBLOCK)"]
-    IN_USB["Teclado e Mouse USB (/dev/input/eventX via evdev)"]
-    APP["Camada 1: Aplicação em C (2_geometry_dash/geometry_dash.c) - Lógica, FSM, Física, Inputs"]
-    DRV_C["Camada 2a: Abstração ISA em C (2_geometry_dash/gpu_driver.c/.h) - Clipping 320x240, Opcodes, VSYNC"]
-    DRV_ASM["Camada 2b: Driver Assembly ARMv7 (2_geometry_dash/gpu_asm.S) - Syscalls svc e MMIO"]
-    BRIDGE["Lightweight HPS-to-FPGA Bridge (0xFF200000, O_SYNC)"]
-    FPGA["Camada 3: Coprocessador FPGA (ghrd_top.v -> rtl/test_top.v) - PIO, FIFO, FSM, Rasterizer, Duplo Buffer, VGA"]
+![Arquitetura Geral do Sistema — HPS, Interface MMIO/FIFO e Coprocessador FPGA](docs/arquitetura_sistema.jpg)
 
-    IN_TTY --> APP
-    IN_USB --> APP
-    APP --> DRV_C
-    DRV_C --> DRV_ASM
-    DRV_ASM --> BRIDGE
-    BRIDGE --> FPGA
+O funcionamento integrado segue um fluxo claro entre o **HPS (Linux ARMv7)** e a **FPGA**: o código do jogo consulta o cabeçalho da API gráfica em C para solicitar primitivas e controle de quadro; a camada em C realiza o recorte de coordenadas e empacota cada comando em palavras de 32 bits conforme a ISA do coprocessador; em seguida, invoca o driver em Assembly ARMv7, que mapeia a ponte *Lightweight HPS-to-FPGA* na memória virtual do processo via MMIO (sem cache) e escreve as instruções nos registradores do PIO enquanto monitora o status da FIFO. Na FPGA, a lógica de borda detecta cada nova palavra no PIO, grava na FIFO de comandos e alimenta o pipeline gráfico (Fetch → Decode → Control Unit → Rasterizer/Motores Gráficos → Duplo Buffer → VGA).
+
+**Ligação entre o fluxo e os arquivos do projeto:**
+
+```text
+2_geometry_dash/geometry_dash.c  (Aplicação do jogo e inputs)
+   └─▶ gpu_driver.h              (Definição da API e opcodes da ISA 32-bit)
+        └─▶ gpu_driver.c         (Recorte 320x240, montagem das instruções e VSYNC)
+             └─▶ gpu_asm.S       (Syscalls /dev/mem + mmap2, polling STATUS e escrita MMIO)
+                  └─▶ Ponte LW 0xFF200000
+                       └─▶ ghrd_top.v       (PIOs + detector de mudança no barramento)
+                            └─▶ rtl/test_top.v (FIFO -> Pipeline -> Duplo Buffer -> VGA)
 ```
 
-### 3.2 Camada 1 — Aplicação do Jogo (`2_geometry_dash/geometry_dash.c`)
+### 3.2 Camada 1 — Aplicação do Jogo
 
-- **Execução *single-threaded*:** não utiliza `pthread`, `fork` ou threads auxiliares (`compilar.sh` linka apenas `-lm`). O loop principal síncrono em `main()` executa: leitura de entradas -> passo fixo de física (`FRAME_DT = 1.0 / 59.52`, `MAX_STEPS = 4`) -> animação/partículas -> renderização + `gpu_swap()`.
-- **Sinais POSIX:** `SIGINT`, `SIGTERM`, `SIGHUP` e `SIGQUIT` apenas sinalizam `running = 0` (`sig_atomic_t`) para garantir o desligamento seguro da tela (`DISPLAY 0`), liberação do grab USB e restauração do terminal.
+- **Execução *single-threaded*:** não utiliza `pthread`, `fork` ou threads auxiliares. O loop principal síncrono executa em sequência fixa: leitura não-bloqueante de entradas → passo de física a `~59,52 Hz` → animação/partículas → renderização no *backbuffer* e troca sincronizada no VSYNC.
+- **Tratamento de sinais POSIX:** sinais de interrupção e término encerram o loop de forma segura, desligando a exibição VGA, liberando os dispositivos USB e restaurando o modo original do terminal.
 - **Mecânica e Fases:**
-  - Modos **Cubo** (pulo com buffer de 8 quadros e rotação) e **Nave** (impulso por toque ou voo contínuo ao segurar).
-  - Portais de modo (Cubo/Nave), gravidade normal/invertida, velocidade (lenta/normal/rápida), *orbs* amarelo/azul, *pads* de super pulo e **3 moedas por fase** (ou pontuação por distância + moedas no modo infinito).
-  - **3 fases fixas** (`1 NEON`, `2 PULSE`, `3 INFERNO`) + **Fase 4 procedural (`INFINITA`)** que aumenta velocidade e dificuldade progressivamente, salvando recordes e tentativas em `geometry_dash.sav`.
-- **Máquina de Estados do Jogo (`screen_t` + `paused`):**
+  - Modos **Cubo** (pulo com *jump buffer* de 8 quadros e rotação) e **Nave** (impulso por toque ou voo contínuo ao segurar).
+  - Portais de modo (Cubo/Nave), inversão de gravidade, alteração de velocidade (lenta/normal/rápida), *orbs* amarelo/azul, *pads* de super pulo e **3 moedas por fase** (ou pontuação por distância + moedas no modo infinito).
+  - **3 fases fixas** (`1 NEON`, `2 PULSE`, `3 INFERNO`) e **Fase 4 procedural (`INFINITA`)** com progressão contínua de velocidade e dificuldade, salvando recordes e tentativas localmente em disco.
+- **Máquina de Estados do Jogo:**
 
 ```mermaid
 stateDiagram-v2
@@ -121,38 +119,38 @@ stateDiagram-v2
 ```
 
 - **Tratamento Híbrido de Inputs (Teclado e Mouse):**
-  - **Terminal (SSH/Serial):** `setup_term()` configura `STDIN_FILENO` em modo *raw* (`termios` sem `ICANON`/`ECHO`) e `O_NONBLOCK`; `poll_keys()` decodifica teclas e sequências de escape ANSI (setas) sem bloquear o loop.
-  - **USB nativo via Linux `evdev`:** `evdev_scan()` varre `/dev/input/event0` a `event31` a cada 1 segundo (suporte *plug-and-play* para até `MAX_EVDEV = 8` dispositivos), identifica teclados (`KEY_SPACE`) e mouses (`BTN_LEFT`) via `EVIOCGBIT` e aplica `EVIOCGRAB` exclusivo (evitando vazamento de teclas para o console/login da placa). `evdev_event()` distingue pressionar (`value == 1`) de soltar (`value == 0`) mantendo a máscara `usb_jump` (`G.hold`), o que permite **segurar** espaço/clique esquerdo para pular continuamente no Cubo e subir na Nave.
+  - **Terminal (SSH/Serial):** configura a entrada padrão em modo *raw* e não-bloqueante via `termios`, decodificando teclas simples e sequências de escape ANSI (setas) sem travar o loop.
+  - **USB nativo via Linux `evdev`:** varre periodicamente os dispositivos de entrada do sistema (suporte *plug-and-play*), identifica teclados e mouses pelas capacidades reportadas pelo kernel e ativa captura exclusiva para evitar que teclas vazem para o console de login da placa. Como `evdev` informa pressionar e soltar separadamente, o jogo suporta **segurar** o botão para pular continuamente no Cubo e subir continuamente na Nave.
 
 ### 3.3 Camada 2 — Driver Assembly ARMv7 e Abstração em C
 
-- **Driver de baixo nível ([`2_geometry_dash/gpu_asm.S`](2_geometry_dash/gpu_asm.S)):** concentra **100% do acesso ao kernel e ao hardware** seguindo AAPCS e Linux EABI (`r7` + `svc #0`):
-  - Abre `/dev/mem` com `O_RDWR | O_SYNC` (`SYS_OPEN = 5`) e mapeia 4 KB da ponte Lightweight (`0xFF200000`) via `SYS_MMAP2 = 192` para acesso **MMIO** sem cache (*strongly ordered*).
-  - Escreve instruções de 32 bits em `CMD` (`+0x00`) com barreira `dmb sy` e lê `STATUS` (`+0x10`).
-  - Implementa controle de fluxo (`gpu_asm_wait_not_full`), envio seguro com inserção automática de `OP_NOP` entre palavras repetidas (`gpu_asm_send`) e espera de ociosidade com dupla confirmação consecutiva (`gpu_asm_wait_idle`).
-- **Camada de abstração em C ([`2_geometry_dash/gpu_driver.c`](2_geometry_dash/gpu_driver.c) / [`gpu_driver.h`](2_geometry_dash/gpu_driver.h)):**
-  - Habilita a ponte via `/sys/class/fpga-bridge/lwhps2fpga/enable` sem `system()`.
-  - Empacota as instruções de 32 bits da ISA, realiza *clipping* em `320x240` para retângulos e triângulos e orquestra `gpu_swap()` e `gpu_display()`.
+- **Driver de baixo nível em Assembly ARMv7:** concentra **100% do acesso ao kernel e ao hardware**, seguindo a convenção AAPCS e chamadas de sistema Linux EABI:
+  - Abre a memória física com `O_RDWR | O_SYNC` e mapeia 4 KB da ponte Lightweight (`0xFF200000`) via `mmap2`, habilitando acesso **MMIO** sem cache (*strongly ordered*).
+  - Escreve instruções de 32 bits no registrador de comando usando barreira de memória (`dmb sy`) e lê o registrador de status.
+  - Realiza controle de fluxo via *polling* do bit de FIFO cheia, injeta automaticamente `OP_NOP` entre instruções idênticas consecutivas e aguarda o estado ocioso com dupla leitura consecutiva para sincronizar com o VSYNC.
+- **Camada de abstração em C:**
+  - Habilita a ponte HPS-FPGA via `sysfs` na inicialização, evitando chamadas de shell externas.
+  - Empacota as instruções de 32 bits da ISA, realiza *clipping* na janela `320x240` para retângulos e triângulos e expõe funções de controle de quadro e exibição.
 
-### 3.4 Camada 3 — Coprocessador Gráfico em FPGA (`ghrd_top.v` e `rtl/`)
+### 3.4 Camada 3 — Coprocessador Gráfico em FPGA
 
-- **Detecção de escrita no PIO ([`ghrd_top.v`](ghrd_top.v)):** compara `pio_cmd_export != cmd_prev` a 50 MHz e gera pulso de 1 ciclo em `hps_fifo_wr_en` quando há mudança no barramento.
-- **Fila de comandos ([`rtl/gpu_cmd_fifo.v`](rtl/gpu_cmd_fifo.v)):** FIFO síncrona de 32 posições com sinal `almost_full` ativado com margem de 6 posições (`MARGIN = 6`), protegendo contra perda de comandos pela latência da ponte.
-- **Unidade de controle e pipeline ([`rtl/control_unit_32.v`](rtl/control_unit_32.v)):** `instruction_fetch_unit` -> `instruction_register` -> `instruction_decoder` -> FSM (`S_FETCH`, `S_DECODE`, `S_EXEC`, `S_WAIT`, `S_SWAP`, `S_SWAP2`, `S_HALT`). Na primeira escrita do HPS, `hps_owner` em [`rtl/test_top.v`](rtl/test_top.v) bloqueia os switches `SW` da placa para evitar interferência.
-- **Duplo Buffer + VGA ([`rtl/test_top.v`](rtl/test_top.v), [`rtl/frame_control_unit.v`](rtl/frame_control_unit.v)):** o `rasterizer` (50 MHz) desenha no *backbuffer*, enquanto o `compositor` e o `vga_driver` (25 MHz) leem o *frontbuffer* combinando polígonos, *sprites* e *background*. A troca ocorre exclusivamente no pulso de `VSYNC` via handshake CDC (50 MHz <-> 25 MHz) disparado por `FRAME_SWAP`.
+- **Detecção de escrita no PIO:** monitora a saída do PIO de comando a 50 MHz e gera um pulso de escrita de 1 ciclo na FIFO sempre que o valor de 32 bits muda no barramento.
+- **Fila de comandos:** FIFO síncrona de 32 posições com sinal de *almost full* ativado com margem de 6 posições, protegendo contra perda de comandos pela latência da ponte.
+- **Unidade de controle e pipeline:** busca a instrução da FIFO, registra no IR, decodifica opcode/campos e sequencia a FSM de execução (polígonos, sprites, *background*, troca de buffer e parada). Ao receber o primeiro comando do HPS, os switches físicos da placa são isolados para evitar interferência.
+- **Duplo Buffer + VGA:** o rasterizador (50 MHz) desenha no *backbuffer*, enquanto o compositor e o controlador VGA (25 MHz) leem o *frontbuffer* combinando polígonos, *sprites* e *background*. A troca ocorre exclusivamente no pulso de VSYNC via *handshake* entre domínios de clock (CDC 50 ↔ 25 MHz) disparado por `FRAME_SWAP`.
 
 ### 3.5 Justificativa das Principais Decisões de Projeto
 
 | Decisão | Problema Original | Solução Adotada e Justificativa |
 | :--- | :--- | :--- |
-| **Duplo buffer pré-compositor com `FRAME_SWAP` no VSYNC** | Framebuffer único de polígonos causava "pisca-pisca" durante `CLEAR` + redesenho; antigo buffer pós-compositor gastava ~160 M10K e só atrasava 1 quadro | `frame_control_unit.v` alterna *front/back* apenas no `vsync_pulse`, eliminando *flicker*/*tearing* e travando o loop em ~59,5 Hz |
-| **Eliminação de `usleep` por comando** | `usleep(8)` no Linux dormia ~80–100 µs por instrução, atrasando cada quadro em dezenas de ms | Acesso `O_SYNC` + barreira `dmb sy` + polling direto no bit `STS_FULL` em Assembly |
-| **FIFO com `almost_full` (`MARGIN = 6`)** | Latência de leitura/escrita da ponte LW poderia causar sobrescrita se o status chegasse atrasado | `STS_FULL` sobe quando restam 6 posições na FIFO de 32 entradas, garantindo margem segura ao HPS |
-| **Injeção de `OP_NOP` entre palavras iguais** | O PIO paralelo não possui *write strobe*; `ghrd_top.v` só enfileira quando `pio_cmd` muda de valor | `gpu_asm_send` compara com `*last_word` e injeta `0x00000000` (`OP_NOP`), descartado sem efeito em `S_DECODE` |
-| **Flag `DISPLAY` (`0x0500000D`)** | Qualquer escrita antiga deixava lixo residual na tela antes de o programa estar pronto | Vídeo inicia preto (`display_on = 0`); o jogo preenche os dois buffers iniciais antes de ligar `DISPLAY 1`, desligando ao sair |
-| **Recorte (*clipping*) `320x240` em C e no `rasterizer`** | Campos `X` (9 bits) e `Y` (8 bits) sem sinal causavam *wrap-around* para o outro lado da tela | `gpu_rect`/`gpu_tri` recortam ou descartam geometrias fora da tela antes de enviar à FPGA |
-| **Entrada híbrida (`evdev` + `termios`)** | Periféricos USB da placa não enviam teclas ao terminal SSH/serial e o TTY não informa soltura de tecla | Leitura simultânea de `/dev/input/eventX` (com evento de segurar/soltar e mouse) e `STDIN` não-bloqueante |
-| **Extensão via `OP_EXT = 0x0`** | Necessidade de adicionar `FRAME_SWAP` e `DISPLAY` sem quebrar a ISA anterior | Sub-opcodes em `inst[27:24]` sob o opcode `0x0` livre, mantendo `0x00000000` como `NOP` |
+| **Duplo buffer pré-compositor com `FRAME_SWAP` no VSYNC** | Framebuffer único de polígonos causava "pisca-pisca" durante limpeza + redesenho; antigo buffer pós-compositor gastava ~160 M10K e só atrasava 1 quadro | A troca de buffers ocorre apenas no pulso de VSYNC, eliminando *flicker*/*tearing* e travando o loop em ~59,5 Hz |
+| **Eliminação de `usleep` por comando** | `usleep(8)` no Linux dormia ~80–100 µs por instrução, atrasando cada quadro em dezenas de ms | Acesso `O_SYNC` + barreira `dmb sy` + *polling* direto no bit de FIFO cheia em Assembly |
+| **FIFO com *almost full* (`MARGIN = 6`)** | Latência de leitura/escrita da ponte LW poderia causar sobrescrita se o status chegasse atrasado | O sinal de cheio sobe quando restam 6 posições na FIFO de 32 entradas, garantindo margem segura ao HPS |
+| **Injeção de `OP_NOP` entre palavras iguais** | O PIO paralelo não possui *write strobe*; a FPGA só enfileira quando o valor de comando muda | O driver Assembly compara com a última palavra enviada e injeta `0x00000000` (`OP_NOP`), descartado sem efeito na decodificação |
+| **Flag `DISPLAY`** | Qualquer escrita antiga deixava lixo residual na tela antes de o programa estar pronto | Vídeo inicia preto; o jogo preenche os dois buffers iniciais antes de ligar a exibição e desliga ao sair |
+| **Recorte (*clipping*) `320x240` em C e no rasterizador** | Campos `X` (9 bits) e `Y` (8 bits) sem sinal causavam *wrap-around* para o outro lado da tela | Retângulos e triângulos fora da tela são recortados ou descartados antes do envio à FPGA |
+| **Entrada híbrida (`evdev` + `termios`)** | Periféricos USB da placa não enviam teclas ao terminal SSH/serial e o TTY não informa soltura de tecla | Leitura simultânea dos dispositivos `evdev` (com evento de segurar/soltar e mouse) e entrada padrão não-bloqueante |
+| **Extensão via `OP_EXT = 0x0`** | Necessidade de adicionar `FRAME_SWAP` e `DISPLAY` sem quebrar a ISA anterior | Sub-opcodes no nibble `[27:24]` sob o opcode `0x0` livre, mantendo `0x00000000` como `NOP` |
 
 ---
 
@@ -243,6 +241,7 @@ Todas as funções seguem a convenção **ARMv7 AAPCS** (`r0`–`r3` parâmetros
 ├── rtl/                     # Módulos Verilog do coprocessador gráfico e VGA
 ├── ip/                      # IPs customizados do Platform Designer (debounce, edge_detect, intr_capturer, hps_reset)
 ├── data/                    # Arquivos MIF/HEX de paleta, tiles, sprites e background
+├── docs/                    # Diagramas e imagens da documentação
 ├── sw/                      # Utilitário de teste (run_program.c) e rascunho de referência
 ├── ghrd_top.v               # Top-level integrando HPS (soc_system) e GPU (test_top)
 ├── soc_system.qpf / .qsf    # Projeto e pinagem Quartus Prime
@@ -377,10 +376,10 @@ Os testes quantitativos de bancada na placa física DE1-SoC (medição direta de
 - **Limitação da interface PIO:** por detectar mudança de valor em vez de pulso de escrita (*write strobe*), instruções idênticas consecutivas pagam o custo extra de 1 palavra `OP_NOP`.
 
 ### Melhorias Possíveis
-1. **Interrupção (IRQ) de VSYNC:** substituir o *busy-wait* em `gpu_asm_wait_idle` por uma interrupção de hardware no HPS (via `intr_capturer` / driver de kernel ou UIO), reduzindo drasticamente o uso de CPU entre quadros.
-2. **Adoção direta do barramento Avalon-MM:** conectar o [`rtl/gpu_avalon_slave.v`](rtl/gpu_avalon_slave.v) existente diretamente na ponte Lightweight, eliminando a necessidade de `OP_NOP` entre instruções iguais.
-3. **Uso combinado de sprites e *background* em hardware no jogo:** delegar o jogador, moedas e fundo com *parallax* para o `sprite_engine` e `background_engine`, reduzindo o número de comandos de polígonos por quadro.
-4. **Carregamento dinâmico de recursos e sensores:** converter as ROMs ([`rtl/sprite_tile_rom.v`](rtl/sprite_tile_rom.v), [`rtl/tile_patterns_rom.v`](rtl/tile_patterns_rom.v) e `palette_ram` em [`rtl/compositor.v`](rtl/compositor.v)) em RAMs *dual-port* — seguindo o padrão já iniciado na Porta A de [`rtl/tilemap_ram.v`](rtl/tilemap_ram.v) — e criar instruções/registradores MMIO para o driver enviar sprites, tiles e paleta ao iniciar cada jogo sem recompilar a FPGA, além de integrar a leitura do acelerômetro I2C da DE1-SoC.
+1. **Interrupção (IRQ) de VSYNC:** substituir o *busy-wait* de espera de quadro por uma interrupção de hardware no HPS (via driver de kernel ou UIO), reduzindo drasticamente o uso de CPU entre quadros.
+2. **Adoção direta do barramento Avalon-MM:** conectar o controlador Avalon-MM diretamente na ponte Lightweight, fornecendo *write strobe* nativo e eliminando a necessidade de `OP_NOP` entre instruções iguais.
+3. **Uso combinado de sprites e *background* em hardware no jogo:** delegar o jogador, moedas e fundo com *parallax* para os motores dedicados de *sprite* e *background*, reduzindo o número de comandos de polígonos por quadro.
+4. **Carregamento dinâmico de recursos e sensores:** converter as ROMs de sprites, padrões de tiles e paleta em RAMs *dual-port* (seguindo o padrão já iniciado na memória de *tilemap*) e criar instruções/registradores MMIO para o driver enviar esses recursos ao iniciar cada jogo sem recompilar a FPGA, além de integrar a leitura do acelerômetro I2C da DE1-SoC.
 
 ---
 
@@ -388,10 +387,10 @@ Os testes quantitativos de bancada na placa física DE1-SoC (medição direta de
 
 Em conformidade com a Seção 5 de `PBL03texto.pdf`, listam-se explicitamente os requisitos não atendidos ou adaptados no estado atual do projeto:
 
-1. **Leitura do acelerômetro da DE1-SoC (Requisito 4.3):** o jogo lê teclado/mouse USB (`/dev/input/event*`) e terminal (`STDIN`), mas **não implementa** leitura do acelerômetro (`GSENSOR`) da placa.
-2. **Carregamento dinâmico de paleta, tiles e padrões de sprites pela API (Requisito 4.2):** no RTL atual, [`rtl/sprite_tile_rom.v`](rtl/sprite_tile_rom.v), [`rtl/tile_patterns_rom.v`](rtl/tile_patterns_rom.v), [`rtl/tilemap_ram.v`](rtl/tilemap_ram.v) e `palette_ram` em [`rtl/compositor.v`](rtl/compositor.v) são inicializados na síntese a partir de [`data/`](data/) (`sprite_tiles.mif`, `tile_patterns.mif`, `tilemap.mif`, `palette.hex`) e atuam como somente leitura para o HPS (a Porta A de `tilemap_ram.v` ainda está reservada para uso futuro). Assim, o driver posiciona/move/espelha/apaga sprites e controla o *scroll* do fundo em tempo de execução, mas não faz *upload* dinâmico dos pixels/cores dessas memórias. **Impacto prático para rodar outro jogo:**
-   - **Não precisa modificar nem recompilar a FPGA** se o novo jogo desenhar a cena via polígonos (`gpu_clear`, `gpu_color`, `gpu_rect`, `gpu_tri` — como o próprio `2_geometry_dash`, ou jogos como *Pong*, *Snake*, *Tetris*, *Breakout*) ou reutilizar os mesmos sprites, tiles e paleta já gravados no bitstream `.sof`.
-   - **Precisa alterar os arquivos em `data/` e recompilar/regravar o `.sof` no Quartus** apenas se o novo jogo exigir artes novas de sprites, novos tiles de *background* ou outra paleta de cores.
-3. **Mecânica de "eliminação de agrupamentos" (Requisito 3.2 / 4.3):** em vez de um jogo de eliminação de agrupamentos (*match/puzzle*), a equipe implementou o jogo **Geometry Dash**, contemplando todas as exigências estruturais equivalentes (máquina de estados completa, pontuação/progresso, moedas, progressão de dificuldade, pausa, reinício e fim de jogo).
-4. **Uso de sprites e tiles na cena do Geometry Dash:** embora o coprocessador e a API (`gpu_set_sprite`, `gpu_set_scroll`) suportem sprites e *background*, o jogo `2_geometry_dash` renderiza sua cena exclusivamente por meio de primitivas de polígonos (`gpu_clear`, `gpu_color`, `gpu_rect`, `gpu_tri`) no duplo buffer.
-5. **Medições quantitativas em hardware real:** conforme documentado em [`LEIA-ME_V3.txt`](LEIA-ME_V3.txt), a versão V3.3 foi validada em simulação RTL, `qemu-arm` e *bot* de física (Seção 7.3); medições quantitativas em bancada na placa física DE1-SoC (latência de comandos, taxa de atualização e uso de CPU no HPS) não foram realizadas.
+1. **Leitura do acelerômetro da DE1-SoC (Requisito 4.3):** o jogo lê teclado/mouse USB e terminal, mas **não implementa** leitura do acelerômetro da placa.
+2. **Carregamento dinâmico de paleta, tiles e padrões de sprites pela API (Requisito 4.2):** no RTL atual, as memórias de sprites, padrões de tiles, *tilemap* e paleta são inicializadas na síntese a partir dos arquivos estáticos de recursos e atuam como somente leitura para o HPS. Assim, o driver posiciona, move, espelha e apaga sprites e controla o *scroll* do fundo em tempo de execução, mas não faz *upload* dinâmico dos pixels ou cores dessas memórias. **Impacto prático para rodar outro jogo:**
+   - **Não precisa modificar nem recompilar a FPGA** se o novo jogo desenhar a cena via polígonos (`gpu_clear`, `gpu_color`, `gpu_rect`, `gpu_tri` — como o próprio Geometry Dash, ou jogos como *Pong*, *Snake*, *Tetris*, *Breakout*) ou reutilizar os mesmos sprites, tiles e paleta já gravados no bitstream.
+   - **Precisa alterar os arquivos de recursos e recompilar/regravar o `.sof` no Quartus** apenas se o novo jogo exigir artes novas de sprites, novos tiles de *background* ou outra paleta de cores.
+3. **Mecânica de "eliminação de agrupamentos" (Requisito 3.2 / 4.3):** em vez de um jogo de eliminação de agrupamentos (*match/puzzle*), a equipe implementou o **Geometry Dash**, contemplando todas as exigências estruturais equivalentes (máquina de estados completa, pontuação/progresso, moedas, progressão de dificuldade, pausa, reinício e fim de jogo).
+4. **Uso de sprites e tiles na cena do Geometry Dash:** embora o coprocessador e a API suportem sprites e *background*, o jogo renderiza sua cena exclusivamente por meio de primitivas de polígonos no duplo buffer.
+5. **Medições quantitativas em hardware real:** a versão V3.3 foi validada em simulação RTL, `qemu-arm` e *bot* de física (Seção 7.3); medições quantitativas em bancada na placa física DE1-SoC (latência de comandos, taxa de atualização e uso de CPU no HPS) não foram realizadas.
